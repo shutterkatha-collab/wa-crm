@@ -32,6 +32,7 @@ import {
   isTemplateWebhookField,
 } from '@/lib/whatsapp/template-webhook'
 import { applyMessageStatus } from '@/lib/whatsapp/message-status-sync'
+import { COEXISTENCE_WEBHOOK_FIELDS } from '@/lib/whatsapp/embedded-signup'
 
 // The `after()` callback in POST runs within this route's max duration.
 // Inbound processing can fan out to per-media Meta verification calls, so
@@ -329,6 +330,14 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
         continue
       }
 
+      // WhatsApp Business app (coexistence) numbers: messages the owner
+      // sends from the phone app, the one-time chat history replay and
+      // the app's contact list. Different value shapes again.
+      if (isCoexistenceField(change.field)) {
+        await handleCoexistenceChange(change.field, change.value as unknown as CoexistenceValue)
+        continue
+      }
+
       const value = change.value
 
       // Handle status updates
@@ -574,6 +583,200 @@ async function handleReaction(
   if (upsertError) {
     console.error('[webhook] reaction upsert failed:', upsertError.message)
   }
+}
+
+// ============================================================
+// Coexistence (WhatsApp Business app + Cloud API on one number)
+// ============================================================
+
+type CoexistenceField = (typeof COEXISTENCE_WEBHOOK_FIELDS)[number]
+
+function isCoexistenceField(field: string): field is CoexistenceField {
+  return (COEXISTENCE_WEBHOOK_FIELDS as readonly string[]).includes(field)
+}
+
+/** A message as Meta sends it in echoes and history: `to` is set on outbound. */
+type CoexistenceMessage = WhatsAppMessage & { to?: string }
+
+interface CoexistenceValue {
+  metadata?: { display_phone_number?: string; phone_number_id?: string }
+  /** smb_message_echoes — sent by the owner from the WhatsApp Business app. */
+  message_echoes?: CoexistenceMessage[]
+  /** history — one-time replay of past chats, in phases/chunks. */
+  history?: Array<{
+    metadata?: { phase?: number; chunk_order?: number; progress?: number }
+    threads?: Array<{ id?: string; messages?: CoexistenceMessage[] }>
+    errors?: Array<{ code?: number; title?: string; message?: string }>
+  }>
+  /** smb_app_state_sync — contacts saved in the WhatsApp Business app. */
+  state_sync?: Array<{
+    type?: string
+    action?: string
+    contact?: { full_name?: string; first_name?: string; phone_number?: string }
+  }>
+}
+
+async function loadConfigForPhoneNumber(phoneNumberId: string | undefined) {
+  if (!phoneNumberId) return null
+  const { data, error } = await supabaseAdmin()
+    .from('whatsapp_config')
+    .select('*')
+    .eq('phone_number_id', phoneNumberId)
+  if (error || !data || data.length !== 1) {
+    console.error(
+      '[webhook] coexistence event: no single config for phone_number_id',
+      phoneNumberId,
+      error ?? `${data?.length ?? 0} rows`
+    )
+    return null
+  }
+  return data[0]
+}
+
+async function handleCoexistenceChange(field: CoexistenceField, value: CoexistenceValue) {
+  const config = await loadConfigForPhoneNumber(value?.metadata?.phone_number_id)
+  if (!config) return
+  const businessPhone = normalizePhone(value.metadata?.display_phone_number ?? '')
+
+  if (field === 'smb_app_state_sync') {
+    for (const item of value.state_sync ?? []) {
+      if (item.type !== 'contact' || item.action === 'remove') continue
+      const phone = normalizePhone(item.contact?.phone_number ?? '')
+      if (!phone) continue
+      await findOrCreateContact(config.account_id, config.user_id, {
+        phone,
+        waUserId: null,
+        waParentUserId: null,
+        waUsername: null,
+        name: (item.contact?.full_name || item.contact?.first_name || '').trim(),
+      })
+    }
+    return
+  }
+
+  const accessToken = decrypt(config.access_token)
+  const mirror = config.mirror_inbound_media !== false ? { accountId: config.account_id } : null
+
+  if (field === 'smb_message_echoes') {
+    for (const message of value.message_echoes ?? []) {
+      if (!message.to) continue
+      await storeCoexistenceMessage(config, accessToken, mirror, message, message.to, 'agent')
+    }
+    return
+  }
+
+  // history
+  for (const chunk of value.history ?? []) {
+    if (chunk.errors?.length) {
+      console.warn('[webhook] history sync error from Meta:', JSON.stringify(chunk.errors))
+    }
+    for (const thread of chunk.threads ?? []) {
+      const customer = normalizePhone(thread.id ?? '')
+      if (!customer) continue
+      for (const message of thread.messages ?? []) {
+        const from = normalizePhone(message.from ?? '')
+        const direction =
+          from && from === customer
+            ? 'customer'
+            : from && businessPhone && from === businessPhone
+              ? 'agent'
+              : message.to
+                ? 'agent'
+                : 'customer'
+        await storeCoexistenceMessage(config, accessToken, mirror, message, customer, direction)
+      }
+    }
+  }
+}
+
+/**
+ * Store one echoed / historical message in the customer's conversation.
+ * Deliberately quiet: no unread bump, no automations, flows, AI replies or
+ * public webhooks — these are messages the business already handled in
+ * the phone app, not new inbound traffic.
+ */
+async function storeCoexistenceMessage(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  config: any,
+  accessToken: string,
+  mirror: { accountId: string } | null,
+  message: CoexistenceMessage,
+  customerPhone: string,
+  direction: 'customer' | 'agent'
+) {
+  if (!message.id || message.type === 'reaction') return
+  const phone = normalizePhone(customerPhone)
+  if (!phone) return
+
+  const contactOutcome = await findOrCreateContact(config.account_id, config.user_id, {
+    phone,
+    waUserId: null,
+    waParentUserId: null,
+    waUsername: null,
+    name: '',
+  })
+  if (!contactOutcome) return
+  const convResult = await findOrCreateConversation(
+    config.account_id,
+    config.user_id,
+    contactOutcome.contact.id
+  )
+  if (!convResult) return
+  const conversation = convResult.conversation
+
+  const { contentText, mediaUrl, mediaType } = await parseMessageContent(message, accessToken, mirror)
+  const sentAt = metaTimestampToIso(message.timestamp) ?? new Date().toISOString()
+
+  const { data: inserted, error } = await supabaseAdmin()
+    .from('messages')
+    .upsert(
+      {
+        conversation_id: conversation.id,
+        sender_type: direction,
+        content_type: toStoredContentType(message.type),
+        content_text: contentText,
+        media_url: mediaUrl,
+        media_type: mediaType,
+        message_id: message.id,
+        status: direction === 'agent' ? 'sent' : 'delivered',
+        created_at: sentAt,
+      },
+      { onConflict: 'conversation_id,message_id', ignoreDuplicates: true }
+    )
+    .select('id')
+
+  if (error) {
+    console.error('[webhook] error storing coexistence message:', error)
+    return
+  }
+  if (!inserted || inserted.length === 0) return
+
+  // Only move the conversation preview forward, never back (history
+  // arrives newest-phase first and out of order).
+  await supabaseAdmin()
+    .from('conversations')
+    .update({
+      last_message_text: contentText || `[${message.type}]`,
+      last_message_at: sentAt,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', conversation.id)
+    .or(`last_message_at.is.null,last_message_at.lt.${sentAt}`)
+}
+
+/**
+ * messages.content_type CHECK (migration 010) allows text, image,
+ * document, audio, video, location, template, interactive — map the rest.
+ */
+function toStoredContentType(type: string): string {
+  const allowed = new Set([
+    'text', 'image', 'document', 'audio', 'video',
+    'location', 'template', 'interactive',
+  ])
+  if (allowed.has(type)) return type
+  if (type === 'sticker') return 'image'
+  if (type === 'button') return 'interactive'
+  return 'text'
 }
 
 async function processMessage(

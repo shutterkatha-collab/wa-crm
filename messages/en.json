@@ -1955,7 +1955,20 @@
       "phoneNumberIdNotNumeric": "Phone Number ID must contain only digits. Copy the numeric id from Meta → WhatsApp → API Setup, not the phone number itself.",
       "wabaIdNotNumeric": "WhatsApp Business Account ID must contain only digits. Copy it from Meta → WhatsApp → API Setup.",
       "wabaSubscribed": "The WhatsApp Business Account is subscribed to this app — inbound webhooks can be delivered.",
-      "wabaNotSubscribed": "The WhatsApp Business Account is not subscribed to this app, so Meta will not deliver inbound webhooks. Re-enter the access token and save again to subscribe it."
+      "wabaNotSubscribed": "The WhatsApp Business Account is not subscribed to this app, so Meta will not deliver inbound webhooks. Re-enter the access token and save again to subscribe it.",
+      "businessApp": {
+        "title": "Connect WhatsApp Business app number",
+        "description": "Use a number that is already on the WhatsApp Business app. It keeps working on your phone, and every chat also shows up here.",
+        "button": "Connect WhatsApp Business app",
+        "connecting": "Waiting for Meta…",
+        "connected": "WhatsApp Business app number connected",
+        "connectedTo": "Connected to {name}",
+        "failed": "Could not finish connecting the WhatsApp Business app number",
+        "cancelled": "Connection cancelled",
+        "historySyncFailed": "Connected, but Meta did not accept the chat history sync request. New messages will still arrive.",
+        "notConfigured": "Set META_EMBEDDED_SIGNUP_CONFIG_ID on the server (the Facebook Login for Business configuration id) to enable this.",
+        "note": "You will scan a QR code from the WhatsApp Business app (Settings → Linked devices) during the Meta popup. Keep the app open on your phone at least every 14 days so the connection stays active."
+      }
     },
     "sections": {
       "overview": "Overview",

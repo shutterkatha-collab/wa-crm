@@ -24,6 +24,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Switch } from '@/components/ui/switch';
 import { SettingsPanelHead } from './settings-panel-head';
+import { WhatsAppBusinessAppConnect } from './whatsapp-business-app-connect';
 import {
   Accordion,
   AccordionItem,
@@ -582,6 +583,12 @@ export function WhatsAppConfig() {
             </div>
           </Alert>
         )}
+
+        <WhatsAppBusinessAppConnect
+          onConnected={() => {
+            if (loadedAccountIdRef.current) void fetchConfig(loadedAccountIdRef.current);
+          }}
+        />
 
         {/* Last save failed — why, which field, and what to quote to Meta */}
         {saveFailure && (
